@@ -1,7 +1,8 @@
 """基于 API Key 的简易角色鉴权。
 
-* umpire（裁判）：报新球 + 更正旧球；
-* assistant（助理）：只能报新球。
+* umpire（裁判）：报新球 + 更正旧球 + 批量叫场；
+* assistant（助理）：报新球 + 批量叫场；
+* frontdesk（前台）：批量叫场与占用查询。
 
 请求头 ``X-API-Key``，在 /docs 页面点右上角 Authorize 即可演示。
 """
@@ -17,7 +18,7 @@ from .config import settings
 
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
-Role = Literal["umpire", "assistant"]
+Role = Literal["umpire", "assistant", "frontdesk"]
 
 
 def require_role(*allowed: Role):
@@ -28,6 +29,8 @@ def require_role(*allowed: Role):
             role: Role = "umpire"
         elif api_key == settings.assistant_api_key:
             role = "assistant"
+        elif api_key == settings.frontdesk_api_key:
+            role = "frontdesk"
         else:
             raise HTTPException(status_code=401, detail="API Key 无效")
         if role not in allowed:

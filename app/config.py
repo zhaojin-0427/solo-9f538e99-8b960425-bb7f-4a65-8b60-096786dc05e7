@@ -10,6 +10,8 @@ class Settings:
     db_path: str = os.getenv("SCORE_DB_PATH", "data/badminton.db")
     umpire_api_key: str = os.getenv("UMPIRE_API_KEY", "umpire-key")
     assistant_api_key: str = os.getenv("ASSISTANT_API_KEY", "assistant-key")
+    # 前台（批量叫场）Key；裁判/助理 Key 同样可以调用叫场接口
+    frontdesk_api_key: str = os.getenv("FRONTDESK_API_KEY", "frontdesk-key")
     # 写入事务获取锁的等待时间（毫秒），并发入账时后到者等待先到者提交
     busy_timeout_ms: int = int(os.getenv("SQLITE_BUSY_TIMEOUT_MS", "5000"))
 

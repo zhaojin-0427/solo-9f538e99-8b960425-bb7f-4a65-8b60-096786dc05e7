@@ -49,6 +49,50 @@ CREATE TABLE IF NOT EXISTS corrections (
     created_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_corrections_game ON corrections(game_id);
+
+-- 批量叫场批次：一次请求一行，保存提交时的场地号列表与候场局号顺序。
+CREATE TABLE IF NOT EXISTS court_call_batches (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    requested_courts   TEXT NOT NULL,              -- JSON: [场地号, ...]（提交顺序）
+    requested_games    TEXT NOT NULL,              -- JSON: [局号, ...]（候场先后）
+    selected_count     INTEGER NOT NULL DEFAULT 0,
+    created_at         TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 叫场分配台账：每局最多叫场一次（UNIQUE(game_id)，释放后仍保留历史）。
+-- state: held=占用中；released=局末已释放（更正复场会重新置 held）。
+CREATE TABLE IF NOT EXISTS court_assignments (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id    INTEGER NOT NULL REFERENCES court_call_batches(id),
+    game_id     INTEGER NOT NULL REFERENCES games(id),
+    court_no    INTEGER NOT NULL,
+    players     TEXT NOT NULL,                     -- JSON: 四名登记姓名
+    state       TEXT NOT NULL DEFAULT 'held',
+    called_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    released_at TEXT,
+    UNIQUE (game_id)
+);
+CREATE INDEX IF NOT EXISTS idx_assignments_batch ON court_assignments(batch_id);
+CREATE INDEX IF NOT EXISTS idx_assignments_state ON court_assignments(state);
+CREATE INDEX IF NOT EXISTS idx_assignments_court ON court_assignments(court_no);
+
+-- 当前场地占用：court_no 主键即“一片场地同一时刻至多一局”的硬约束。
+CREATE TABLE IF NOT EXISTS court_holds (
+    court_no    INTEGER PRIMARY KEY,
+    game_id     INTEGER NOT NULL REFERENCES games(id),
+    batch_id    INTEGER NOT NULL,
+    assigned_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 当前球员占用：player_name 主键即“一名登记球员同一时刻至多在一局”的硬约束。
+CREATE TABLE IF NOT EXISTS player_holds (
+    player_name TEXT PRIMARY KEY,
+    game_id     INTEGER NOT NULL REFERENCES games(id),
+    court_no    INTEGER NOT NULL,
+    batch_id    INTEGER NOT NULL,
+    assigned_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_player_holds_game ON player_holds(game_id);
 """
 
 
@@ -178,4 +222,177 @@ def record_correction(
         VALUES (?, ?, ?, ?, ?, ?)
         """,
         (game_id, rally_seq, old_winner, new_winner, 1 if accepted else 0, reject_reason),
+    )
+
+
+# ---------- 批量叫场 / 占用 ----------
+
+
+def insert_batch(
+    conn: sqlite3.Connection, requested_courts: list[int], requested_games: list[int]
+) -> int:
+    cur = conn.execute(
+        """
+        INSERT INTO court_call_batches (requested_courts, requested_games, selected_count)
+        VALUES (?, ?, 0)
+        """,
+        (json.dumps(requested_courts), json.dumps(requested_games)),
+    )
+    return int(cur.lastrowid)
+
+
+def set_batch_selected_count(conn: sqlite3.Connection, batch_id: int, count: int) -> None:
+    conn.execute(
+        "UPDATE court_call_batches SET selected_count = ? WHERE id = ?",
+        (count, batch_id),
+    )
+
+
+def insert_assignment(
+    conn: sqlite3.Connection,
+    batch_id: int,
+    game_id: int,
+    court_no: int,
+    players: list[str],
+) -> int:
+    cur = conn.execute(
+        """
+        INSERT INTO court_assignments (batch_id, game_id, court_no, players, state)
+        VALUES (?, ?, ?, ?, 'held')
+        """,
+        (batch_id, game_id, court_no, json.dumps(players, ensure_ascii=False)),
+    )
+    return int(cur.lastrowid)
+
+
+def insert_court_hold(
+    conn: sqlite3.Connection, court_no: int, game_id: int, batch_id: int
+) -> None:
+    conn.execute(
+        "INSERT INTO court_holds (court_no, game_id, batch_id) VALUES (?, ?, ?)",
+        (court_no, game_id, batch_id),
+    )
+
+
+def insert_player_holds(
+    conn: sqlite3.Connection,
+    players: list[str],
+    game_id: int,
+    court_no: int,
+    batch_id: int,
+) -> None:
+    conn.executemany(
+        """
+        INSERT INTO player_holds (player_name, game_id, court_no, batch_id)
+        VALUES (?, ?, ?, ?)
+        """,
+        [(name, game_id, court_no, batch_id) for name in players],
+    )
+
+
+def get_assignment_by_game(conn: sqlite3.Connection, game_id: int) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM court_assignments WHERE game_id = ?", (game_id,)
+    ).fetchone()
+
+
+def list_assignments(conn: sqlite3.Connection, batch_id: int | None = None) -> list[sqlite3.Row]:
+    if batch_id is None:
+        return conn.execute("SELECT * FROM court_assignments ORDER BY id").fetchall()
+    return conn.execute(
+        "SELECT * FROM court_assignments WHERE batch_id = ? ORDER BY id", (batch_id,)
+    ).fetchall()
+
+
+def list_batches(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return conn.execute("SELECT * FROM court_call_batches ORDER BY id").fetchall()
+
+
+def list_court_holds(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return conn.execute("SELECT * FROM court_holds ORDER BY court_no").fetchall()
+
+
+def list_player_holds(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return conn.execute("SELECT * FROM player_holds ORDER BY player_name").fetchall()
+
+
+def get_court_hold(conn: sqlite3.Connection, court_no: int) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM court_holds WHERE court_no = ?", (court_no,)
+    ).fetchone()
+
+
+def get_player_hold(conn: sqlite3.Connection, player_name: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM player_holds WHERE player_name = ?", (player_name,)
+    ).fetchone()
+
+
+def rally_counts_by_game(conn: sqlite3.Connection, game_ids: list[int]) -> dict[int, int]:
+    if not game_ids:
+        return {}
+    placeholders = ",".join("?" for _ in game_ids)
+    rows = conn.execute(
+        f"SELECT game_id, COUNT(*) AS cnt FROM rallies WHERE game_id IN ({placeholders}) "
+        "GROUP BY game_id",
+        game_ids,
+    ).fetchall()
+    return {int(r["game_id"]): int(r["cnt"]) for r in rows}
+
+
+def called_game_ids(conn: sqlite3.Connection, game_ids: list[int]) -> set[int]:
+    if not game_ids:
+        return set()
+    placeholders = ",".join("?" for _ in game_ids)
+    rows = conn.execute(
+        f"SELECT DISTINCT game_id FROM court_assignments WHERE game_id IN ({placeholders})",
+        game_ids,
+    ).fetchall()
+    return {int(r["game_id"]) for r in rows}
+
+
+def release_occupancy(conn: sqlite3.Connection, game_id: int) -> None:
+    """局末释放：删除当前场地/球员占用，并把台账置为 released（幂等）。"""
+    conn.execute("DELETE FROM court_holds WHERE game_id = ?", (game_id,))
+    conn.execute("DELETE FROM player_holds WHERE game_id = ?", (game_id,))
+    conn.execute(
+        """
+        UPDATE court_assignments
+           SET state = 'released', released_at = datetime('now')
+         WHERE game_id = ? AND state = 'held'
+        """,
+        (game_id,),
+    )
+
+
+def reacquire_occupancy(
+    conn: sqlite3.Connection,
+    game_id: int,
+    court_no: int,
+    players: list[str],
+    batch_id: int,
+) -> None:
+    """裁判更正让已结束的叫场局复场：取回原场地与四名球员。
+
+    调用方必须已在写事务内确认没有任何一项被其他局占用；
+    两个 holds 表的主键仍是最终硬约束。
+    """
+    conn.execute(
+        "INSERT INTO court_holds (court_no, game_id, batch_id) VALUES (?, ?, ?)",
+        (court_no, game_id, batch_id),
+    )
+    conn.executemany(
+        """
+        INSERT INTO player_holds (player_name, game_id, court_no, batch_id)
+        VALUES (?, ?, ?, ?)
+        """,
+        [(name, game_id, court_no, batch_id) for name in players],
+    )
+    conn.execute(
+        """
+        UPDATE court_assignments
+           SET state = 'held', released_at = NULL, court_no = ?
+         WHERE game_id = ?
+        """,
+        (court_no, game_id),
     )

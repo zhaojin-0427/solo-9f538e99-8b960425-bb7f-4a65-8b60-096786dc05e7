@@ -13,12 +13,18 @@ from .auth import require_role
 from .schemas import (
     CorrectionOut,
     CorrectionRequest,
+    CourtCallBatchDetailOut,
+    CourtCallBatchOut,
+    CourtCallRequest,
+    CourtOccupancyOut,
     CreateGameRequest,
     GameCreatedOut,
     RallyOut,
     RallyRequest,
     ScoreboardResponse,
 )
+
+CALL_ROLES = ("umpire", "assistant", "frontdesk")
 
 
 @asynccontextmanager
@@ -30,12 +36,16 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="羽毛球双打单局记分接口",
-    version="1.0.0",
+    title="羽毛球双打记分与批量叫场接口",
+    version="1.1.0",
     description=(
-        "FastAPI + SQLite 实现的羽毛球双打 21 分制单局记分服务。\n\n"
-        "鉴权：请求头 `X-API-Key`，默认 `umpire-key`（裁判，可报球/更正）"
-        "或 `assistant-key`（助理，仅可报球）。点右上角 **Authorize** 后即可在本页演示。"
+        "FastAPI + SQLite 实现的羽毛球双打 21 分制单局记分服务，"
+        "并提供前台**批量叫场**（场地号列表 + 候场局号列表，最多 12 局；"
+        "兼项球员/场地占用互斥；最多叫局 + 候场字典序取舍；整批原子生效；"
+        "局末释放占用；裁判改分使结束局复场时自动取回原场地与四名球员）。\n\n"
+        "鉴权：请求头 `X-API-Key`，默认 `umpire-key`（裁判）、"
+        "`assistant-key`（助理）或 `frontdesk-key`（前台）。"
+        "点右上角 **Authorize** 后即可在本页演示。"
     ),
     lifespan=lifespan,
 )
@@ -96,7 +106,7 @@ def rallies(game_id: int, conn=Depends(get_conn)):
     "/games/{game_id}/rallies",
     response_model=ScoreboardResponse,
     tags=["比赛"],
-    summary="报新球（裁判/助理均可，按入账先后核对）",
+    summary="报新球（裁判/助理均可，按入账先后核对；局末自动释放场地与球员占用）",
     dependencies=[Depends(require_role("umpire", "assistant"))],
 )
 def add_rally(game_id: int, payload: RallyRequest, conn=Depends(get_conn)):
@@ -107,7 +117,7 @@ def add_rally(game_id: int, payload: RallyRequest, conn=Depends(get_conn)):
     "/games/{game_id}/rallies/{seq}",
     response_model=CorrectionOut,
     tags=["比赛"],
-    summary="裁判更正旧球胜方（越界则退回并指出首个越界球）",
+    summary="裁判更正旧球胜方（越界退回；改分复场冲突时退回并保持分配）",
     dependencies=[Depends(require_role("umpire"))],
 )
 def correct_rally(game_id: int, seq: int, payload: CorrectionRequest, conn=Depends(get_conn)):
@@ -122,3 +132,70 @@ def correct_rally(game_id: int, seq: int, payload: CorrectionRequest, conn=Depen
 )
 def corrections(game_id: int, conn=Depends(get_conn)):
     return services.list_corrections(conn, game_id)
+
+
+@app.post(
+    "/court-calls",
+    response_model=CourtCallBatchOut,
+    status_code=201,
+    tags=["批量叫场"],
+    summary="前台批量叫场：场地号列表 + 候场局号列表（≤12），整批原子生效",
+    dependencies=[Depends(require_role(*CALL_ROLES))],
+)
+def create_court_call(payload: CourtCallRequest, conn=Depends(get_conn)):
+    return services.create_court_call_batch(conn, payload)
+
+
+# 路径别名：兼容 /court_calls 与 /call-batch 两种常见命名，行为完全一致。
+app.add_api_route(
+    "/court_calls",
+    create_court_call,
+    methods=["POST"],
+    response_model=CourtCallBatchOut,
+    status_code=201,
+    tags=["批量叫场"],
+    summary="批量叫场（/court-calls 的下划线别名）",
+    dependencies=[Depends(require_role(*CALL_ROLES))],
+)
+app.add_api_route(
+    "/call-batch",
+    create_court_call,
+    methods=["POST"],
+    response_model=CourtCallBatchOut,
+    status_code=201,
+    tags=["批量叫场"],
+    summary="批量叫场（/court-calls 的短路径别名）",
+    dependencies=[Depends(require_role(*CALL_ROLES))],
+)
+app.add_api_route(
+    "/court-calls/batch",
+    create_court_call,
+    methods=["POST"],
+    response_model=CourtCallBatchOut,
+    status_code=201,
+    tags=["批量叫场"],
+    summary="批量叫场（/court-calls 的 /batch 子路径别名）",
+    dependencies=[Depends(require_role(*CALL_ROLES))],
+)
+
+
+@app.get(
+    "/court-calls",
+    response_model=list[CourtCallBatchDetailOut],
+    tags=["批量叫场"],
+    summary="查看全部叫场批次及其叫到的局号/场地",
+    dependencies=[Depends(require_role(*CALL_ROLES))],
+)
+def list_court_calls(conn=Depends(get_conn)):
+    return services.list_court_call_batches(conn)
+
+
+@app.get(
+    "/courts/occupancy",
+    response_model=CourtOccupancyOut,
+    tags=["批量叫场"],
+    summary="查看当前生效的场地与球员占用（局末释放、改分复场实时变化）",
+    dependencies=[Depends(require_role(*CALL_ROLES))],
+)
+def court_occupancy(conn=Depends(get_conn)):
+    return services.court_occupancy(conn)
